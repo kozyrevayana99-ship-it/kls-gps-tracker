@@ -247,12 +247,16 @@ class KlsOfflineWorkoutStore {
       final ids = preferences.getStringList(_indexKey) ?? <String>[];
       if (!ids.contains(workout.workoutId)) {
         ids.add(workout.workoutId);
-        await preferences.setStringList(_indexKey, ids);
+        if (!await preferences.setStringList(_indexKey, ids)) {
+          throw StateError('local_workout_index_write_failed');
+        }
       }
-      await preferences.setString(
+      if (!await preferences.setString(
         '$_recordPrefix${workout.workoutId}',
         jsonEncode(workout.toJson()),
-      );
+      )) {
+        throw StateError('local_workout_write_failed');
+      }
     });
   }
 
@@ -305,7 +309,9 @@ class KlsOfflineWorkoutStore {
       final json = Map<String, dynamic>.from(jsonDecode(raw) as Map)
         ..addAll(values);
       final updated = KlsOfflineWorkout.fromJson(json);
-      await preferences.setString(key, jsonEncode(updated.toJson()));
+      if (!await preferences.setString(key, jsonEncode(updated.toJson()))) {
+        throw StateError('local_workout_write_failed');
+      }
       return updated;
     });
   }
@@ -327,13 +333,16 @@ class KlsOfflineWorkoutManager {
     KlsGpsTrackerPlatform? gpsPlatform,
     http.Client? httpClient,
     KlsOfflineWorkoutStore? store,
+    Future<Map<String, String>> Function(String userId)? requestHeaders,
   }) : _gpsPlatform = gpsPlatform ?? KlsGpsTrackerPlatform.instance,
        _httpClient = httpClient ?? http.Client(),
-       _store = store ?? KlsOfflineWorkoutStore();
+       _store = store ?? KlsOfflineWorkoutStore(),
+       _requestHeaders = requestHeaders;
 
   final KlsGpsTrackerPlatform _gpsPlatform;
   final http.Client _httpClient;
   final KlsOfflineWorkoutStore _store;
+  final Future<Map<String, String>> Function(String userId)? _requestHeaders;
   static final Set<String> _syncingIds = <String>{};
 
   Future<KlsOfflineWorkout> createWorkout({
@@ -613,13 +622,41 @@ class KlsOfflineWorkoutManager {
     String rawUrl,
     Map<String, dynamic> body,
   ) async {
-    final response = await _httpClient
-        .post(
-          Uri.parse(rawUrl.trim()),
-          headers: const <String, String>{'Content-Type': 'application/json'},
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 20));
+    final uri = Uri.parse(rawUrl.trim());
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    final provider = _requestHeaders;
+    if (provider != null) {
+      // Credentials are read by the host app for the owner of this workout.
+      // Never attach KLS credentials to an arbitrary stored endpoint.
+      if (uri.scheme != 'https' ||
+          uri.host != 'functions.yandexcloud.net' ||
+          uri.userInfo.isNotEmpty ||
+          (uri.hasPort && uri.port != 443)) {
+        throw StateError('untrusted_gps_endpoint');
+      }
+      final userId = body['user_id']?.toString().trim() ?? '';
+      if (userId.isEmpty) throw StateError('workout_owner_missing');
+      headers.addAll(await provider(userId));
+      if ((headers['X-KLS-Authorization'] ?? '').trim().isEmpty) {
+        throw StateError('authorization_required');
+      }
+    }
+    // Preserve the legacy API for standalone plugin clients without a provider.
+    // Authenticated KLS requests must not follow redirects to another origin.
+    final http.Response response;
+    if (provider == null) {
+      response = await _httpClient.post(uri, headers: headers,
+          body: jsonEncode(body)).timeout(const Duration(seconds: 20));
+    } else {
+      final request = http.Request('POST', uri)
+        ..followRedirects = false
+        ..headers.addAll(headers)
+        ..body = jsonEncode(body);
+      response = await (() async {
+        final streamed = await _httpClient.send(request);
+        return http.Response.fromStream(streamed);
+      })().timeout(const Duration(seconds: 20));
+    }
     final decoded = _decodeFunctionBody(response.body);
     if (response.statusCode < 200 ||
         response.statusCode >= 300 ||
