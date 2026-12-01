@@ -89,6 +89,7 @@ class KlsOfflineWorkout {
   static const pendingSyncStatus = 'pending_sync';
   static const syncingStatus = 'syncing';
   static const failedStatus = 'failed';
+  static const deletedCleanupPendingStatus = 'deleted_cleanup_pending';
 
   final String workoutId;
   final String userId;
@@ -120,7 +121,8 @@ class KlsOfflineWorkout {
   bool get isPendingSync =>
       status == pendingSyncStatus ||
       status == syncingStatus ||
-      status == failedStatus;
+      status == failedStatus ||
+      status == deletedCleanupPendingStatus;
 
   int activeElapsedSeconds([DateTime? nowUtc]) {
     final end =
@@ -207,6 +209,11 @@ class KlsOfflineWorkout {
       lastError: json['lastError']?.toString(),
     );
   }
+}
+
+/// A confirmed server-side deletion is not a retryable network failure.
+class _KlsTrainingDeleted implements Exception {
+  const _KlsTrainingDeleted();
 }
 
 class KlsWorkoutSyncResult {
@@ -305,7 +312,12 @@ class KlsOfflineWorkoutStore {
       final json = Map<String, dynamic>.from(jsonDecode(raw) as Map)
         ..addAll(values);
       final updated = KlsOfflineWorkout.fromJson(json);
-      await preferences.setString(key, jsonEncode(updated.toJson()));
+      final saved = await preferences.setString(key, jsonEncode(updated.toJson()));
+      // Do not discard GPS data until the terminal state has been persisted.
+      if (updated.status == KlsOfflineWorkout.deletedCleanupPendingStatus &&
+          !saved) {
+        throw StateError('Unable to persist deleted workout status');
+      }
       return updated;
     });
   }
@@ -484,6 +496,9 @@ class KlsOfflineWorkoutManager {
         return KlsWorkoutSyncResult(workoutId: workoutId, synced: true);
       }
       var workout = loadedWorkout;
+      if (workout.status == KlsOfflineWorkout.deletedCleanupPendingStatus) {
+        return await _discardDeletedWorkout(workoutId);
+      }
       if (!workout.isPendingSync) {
         return KlsWorkoutSyncResult(
           workoutId: workoutId,
@@ -583,6 +598,8 @@ class KlsOfflineWorkoutManager {
         synced: true,
         serverResult: finishResult,
       );
+    } on _KlsTrainingDeleted {
+      return await _discardDeletedWorkout(workoutId);
     } catch (error) {
       final message = error.toString();
       await _store.patch(workoutId, <String, dynamic>{
@@ -596,6 +613,36 @@ class KlsOfflineWorkoutManager {
       );
     } finally {
       _syncingIds.remove(workoutId);
+    }
+  }
+
+  /// Remove only the local copy of a workout explicitly deleted on the server.
+  /// If native cleanup fails, the persisted state prevents further uploads.
+  Future<KlsWorkoutSyncResult> _discardDeletedWorkout(String workoutId) async {
+    try {
+      final workout = await _store.patch(workoutId, <String, dynamic>{
+        'status': KlsOfflineWorkout.deletedCleanupPendingStatus,
+        'lastError': 'training_deleted',
+      });
+      if (workout != null) {
+        if (workout.usesGps) {
+          await _gpsPlatform.deleteStoredWorkout(workoutId);
+        }
+        await _store.remove(workoutId);
+      }
+      // A discarded workout is not a successful upload to the diary.
+      return KlsWorkoutSyncResult(
+        workoutId: workoutId,
+        synced: false,
+        error: 'training_deleted',
+      );
+    } catch (_) {
+      // Retain metadata for local cleanup on a subsequent sync pass.
+      return KlsWorkoutSyncResult(
+        workoutId: workoutId,
+        synced: false,
+        error: 'training_deleted_cleanup_pending',
+      );
     }
   }
 
@@ -621,6 +668,11 @@ class KlsOfflineWorkoutManager {
         )
         .timeout(const Duration(seconds: 20));
     final decoded = _decodeFunctionBody(response.body);
+    if (response.statusCode == 410 &&
+        decoded['success'] == false &&
+        decoded['error_code'] == 'training_deleted') {
+      throw const _KlsTrainingDeleted();
+    }
     if (response.statusCode < 200 ||
         response.statusCode >= 300 ||
         decoded['success'] != true) {
